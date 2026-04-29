@@ -87,4 +87,8 @@ EMSCRIPTEN_BINDINGS(ts_live_module) {
   emscripten::function("setBufferedAudioSamples", &setBufferedAudioSamples);
   emscripten::function("setAudioGain", &setAudioGain);
   emscripten::function("setDualMonoMode", &setDualMonoMode);
+  emscripten::function("setVideoChunkCallback", &setVideoChunkCallback);
+  emscripten::function("setVideoConfigCallback", &setVideoConfigCallback);
+  emscripten::function("pushDecodedYuvFrame", &pushDecodedYuvFrame);
+  emscripten::function("requestSwDecodeFallback", &requestSwDecodeFallback);
 }

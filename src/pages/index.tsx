@@ -25,6 +25,7 @@ import { VolumeMute, VolumeUp } from '@mui/icons-material'
 import { CartesianGrid, LineChart, XAxis, YAxis, Line, Legend } from 'recharts'
 import Head from 'next/head'
 import { WasmModule, StatsData } from '../lib/wasmmodule'
+import * as wasmVideoDecoder from '../lib/wasmVideoDecoder'
 import dayjs from 'dayjs'
 
 import { Program, Service } from 'mirakurun/api'
@@ -113,6 +114,7 @@ const Page: NextPage = () => {
           .then((m: WasmModule) => {
             console.log('then', m)
             console.log("setWasmMod")
+            wasmVideoDecoder.init(m, device)
             setWasmMod(m)
           })
       }
@@ -321,6 +323,7 @@ const Page: NextPage = () => {
         setStopFunc(() => () => {
           console.log('abort fetch')
           ac.abort()
+          wasmVideoDecoder.dispose()
           Module.reset()
           console.log('abort fetch done.')
         })
@@ -368,6 +371,7 @@ const Page: NextPage = () => {
           })
       } else if (playMode === 'file') {
         setStopFunc(() => () => {
+          wasmVideoDecoder.dispose()
           Module.reset()
         })
         const url = `${epgStationServer}/api/videos/${activeRecordedFileId}`

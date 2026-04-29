@@ -51,14 +51,14 @@ set(FFMPEG_CONFIGURE_COMMAND_LIST
     --disable-encoders
     --disable-decoders
     --enable-decoder=aac,ac3
-    --enable-decoder=mpeg2video
+    --enable-decoder=mpeg2video,h264,hevc
     --disable-hwaccels
     --disable-muxers
     --disable-demuxers
     --enable-demuxer=mpegts
     --disable-parsers
     --enable-parser=aac
-    --enable-parser=mpegvideo
+    --enable-parser=mpegvideo,h264,hevc
     --disable-bsfs
     --disable-protocols
     --disable-devices
@@ -86,6 +86,7 @@ set(FFMPEG_LIBRARIES
   ${CMAKE_BINARY_DIR}/install/lib/libavutil.a
   ${CMAKE_BINARY_DIR}/install/lib/libavfilter.a
   ${CMAKE_BINARY_DIR}/install/lib/libswresample.a
+  ${CMAKE_BINARY_DIR}/install/lib/libswscale.a
 )
 
 file(GLOB_RECURSE SOURCES src/*.cpp)
@@ -107,9 +108,14 @@ target_link_options(ts-live PRIVATE
   "SHELL:-s USE_SDL=0"
   "SHELL:-s USE_WEBGPU=1"
   "SHELL:-s FETCH=1"
-  "SHELL:-s INITIAL_MEMORY=174063616"
+  "SHELL:-s INITIAL_MEMORY=268435456"
   "SHELL:-s ENVIRONMENT=web,worker"
+  # ffmpeg のフレーム/スライス並列デコード用に worker を事前確保。
+  # 既存の decoder/video/audio/downloader 4 本 + ffmpeg のフレームスレッド 4 本
+  # 程度を見込んで余裕をもって確保する。
+  "SHELL:-s PTHREAD_POOL_SIZE=12"
   "SHELL:-s MODULARIZE=1 -s EXPORT_NAME=createWasmModule"
+  "SHELL:-s EXPORTED_FUNCTIONS=['_main','_malloc','_free']"
   "SHELL:-s DISABLE_DEPRECATED_FIND_EVENT_TARGET_BEHAVIOR=0"
   "SHELL:--embed-file ${CMAKE_CURRENT_SOURCE_DIR}/src/audio/processor.js@/processor.js"
   )

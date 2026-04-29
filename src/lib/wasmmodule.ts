@@ -23,5 +23,38 @@ export declare interface WasmModule extends EmscriptenModule {
   reset(): void
   setAudioGain(volume: number): void
   setDualMonoMode(mode: number): void
+  setVideoChunkCallback(
+    callback: (info: {
+      data: Uint8Array
+      pts: number
+      isKey: boolean
+      timeBaseNum: number
+      timeBaseDen: number
+    }) => void
+  ): void
+  setVideoConfigCallback(
+    callback: (info: {
+      codec: string
+      width: number
+      height: number
+      timeBaseNum: number
+      timeBaseDen: number
+    }) => void
+  ): void
+  pushDecodedYuvFrame(
+    yPtr: number,
+    yStride: number,
+    uPtr: number,
+    uStride: number,
+    vPtr: number,
+    vStride: number,
+    width: number,
+    height: number,
+    pts: number,
+    timeBaseNum: number,
+    timeBaseDen: number,
+    isKey: number
+  ): void
+  requestSwDecodeFallback(): void
 }
 export declare var Module: WasmModule

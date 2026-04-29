@@ -22,6 +22,7 @@ extern "C" {
 #include <libavutil/opt.h>
 #include <libavutil/pixdesc.h>
 #include <libswresample/swresample.h>
+#include <libswscale/swscale.h>
 }
 
 // tsreadex
@@ -30,7 +31,7 @@ extern "C" {
 CServiceFilter servicefilter;
 int servicefilterRemain = 0;
 
-const size_t MAX_INPUT_BUFFER = 20 * 1024 * 1024;
+const size_t MAX_INPUT_BUFFER = 64 * 1024 * 1024;
 const size_t PROBE_SIZE = 1024 * 1024;
 const size_t DEFAULT_WIDTH = 1920;
 const size_t DEFAULT_HEIGHT = 1080;
@@ -66,6 +67,58 @@ int64_t initPts = -1;
 
 emscripten::val captionCallback = emscripten::val::null();
 
+// WebCodecs HW デコード ハイブリッド
+enum VideoDecodeMode { MODE_MPEG2_WASM = 0, MODE_H264_JS = 1, MODE_HEVC_JS = 2 };
+VideoDecodeMode videoDecodeMode = MODE_MPEG2_WASM;
+emscripten::val videoChunkCallback = emscripten::val::null();
+emscripten::val videoConfigCallback = emscripten::val::null();
+
+// JS 側の WebCodecs が IRAP を見つけられず再生できないストリーム
+// (例: GAORA HD の GDR 専用 HEVC) では、JS 側からこのフラグを立てて
+// wasm 内蔵の ffmpeg ソフトウェアデコーダにフォールバックする。
+std::atomic<bool> swDecodeFallback{false};
+void requestSwDecodeFallback() {
+  spdlog::info("requestSwDecodeFallback: switching to wasm sw decoder");
+  swDecodeFallback = true;
+  waitCv.notify_all();
+}
+
+// Annex B パケット中に IRAP (HEVC) / IDR (H.264) NAL があるか走査する。
+// FFmpeg parser が AV_PKT_FLAG_KEY を立て損ねるストリームのフォールバック。
+static bool packetHasKeyNal(const uint8_t *data, int size, bool isHevc) {
+  if (!data || size < 4)
+    return false;
+  int i = 0;
+  while (i + 3 < size) {
+    int sc = 0;
+    if (data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1) {
+      sc = 3;
+    } else if (data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 0 &&
+               data[i + 3] == 1) {
+      sc = 4;
+    } else {
+      i++;
+      continue;
+    }
+    int nalStart = i + sc;
+    if (nalStart >= size)
+      break;
+    if (isHevc) {
+      int t = (data[nalStart] >> 1) & 0x3F;
+      // BLA_W_LP=16 .. RSV_IRAP_VCL23=23
+      if (t >= 16 && t <= 23)
+        return true;
+    } else {
+      int t = data[nalStart] & 0x1F;
+      if (t == 5) // IDR
+        return true;
+    }
+    i = nalStart + 1;
+  }
+  return false;
+}
+bool videoConfigSent = false;
+
 std::string playFileUrl;
 std::thread downloaderThread;
 
@@ -86,6 +139,76 @@ void setCaptionCallback(emscripten::val callback) {
 void setStatsCallback(emscripten::val callback) {
   //
   statsCallback = callback;
+}
+
+void setVideoChunkCallback(emscripten::val callback) {
+  videoChunkCallback = callback;
+}
+
+void setVideoConfigCallback(emscripten::val callback) {
+  videoConfigCallback = callback;
+}
+
+// JS 側 (WebCodecs) でデコードした I420 を AVFrame 化して videoFrameQueue に push する。
+// 主スレッドから呼ばれる前提（VideoDecoder.output ハンドラ）。
+void pushDecodedYuvFrame(unsigned int yPtr, int yStride, unsigned int uPtr,
+                         int uStride, unsigned int vPtr, int vStride, int width,
+                         int height, double pts, int timeBaseNum,
+                         int timeBaseDen, int isKey) {
+  AVFrame *frame = av_frame_alloc();
+  if (!frame) {
+    return;
+  }
+  frame->format = AV_PIX_FMT_YUV420P;
+  frame->width = width;
+  frame->height = height;
+  frame->pts = (int64_t)pts;
+  frame->time_base.num = timeBaseNum;
+  frame->time_base.den = timeBaseDen;
+  if (isKey) {
+    frame->flags |= AV_FRAME_FLAG_KEY;
+  }
+  if (av_frame_get_buffer(frame, 0) < 0) {
+    spdlog::error("pushDecodedYuvFrame: av_frame_get_buffer failed");
+    av_frame_free(&frame);
+    return;
+  }
+  const uint8_t *ySrc = reinterpret_cast<const uint8_t *>(yPtr);
+  const uint8_t *uSrc = reinterpret_cast<const uint8_t *>(uPtr);
+  const uint8_t *vSrc = reinterpret_cast<const uint8_t *>(vPtr);
+  int chromaW = width / 2;
+  int chromaH = height / 2;
+  // Y は stride が同じならまとめて 1 回 memcpy
+  if (yStride == frame->linesize[0]) {
+    memcpy(frame->data[0], ySrc, (size_t)yStride * height);
+  } else {
+    for (int i = 0; i < height; i++) {
+      memcpy(frame->data[0] + frame->linesize[0] * i, ySrc + yStride * i,
+             width);
+    }
+  }
+  if (uStride == frame->linesize[1]) {
+    memcpy(frame->data[1], uSrc, (size_t)uStride * chromaH);
+  } else {
+    for (int i = 0; i < chromaH; i++) {
+      memcpy(frame->data[1] + frame->linesize[1] * i, uSrc + uStride * i,
+             chromaW);
+    }
+  }
+  if (vStride == frame->linesize[2]) {
+    memcpy(frame->data[2], vSrc, (size_t)vStride * chromaH);
+  } else {
+    for (int i = 0; i < chromaH; i++) {
+      memcpy(frame->data[2] + frame->linesize[2] * i, vSrc + vStride * i,
+             chromaW);
+    }
+  }
+  if (initPts < 0) {
+    initPts = frame->pts;
+  }
+  std::lock_guard<std::mutex> lock(videoFrameMtx);
+  videoFrameFound = true;
+  videoFrameQueue.push_back(frame);
 }
 
 enum DualMonoMode { MAIN = 0, SUB = 1 };
@@ -236,6 +359,8 @@ void resetInternal() {
   audioStreamList.clear();
   captionStream = nullptr;
   videoFrameFound = false;
+  videoDecodeMode = MODE_MPEG2_WASM;
+  videoConfigSent = false;
 }
 
 void reset() {
@@ -246,6 +371,28 @@ void reset() {
 }
 
 void videoDecoderThreadFunc(bool &terminateFlag) {
+  // GDR ストリーム (recovery point から開始) では、ffmpeg が「参照先 POC が無い」
+  // 旨を大量に吐くが、数秒で収束するので fatal 以外は捨てる。
+  av_log_set_level(AV_LOG_FATAL);
+  // 起動時に WebCodecs (JS) で decode するモードなら、JS-drain と packet queue
+  // を奪い合わないようにフォールバック要求が来るまで待機する。
+  while (!terminateFlag && videoDecodeMode != MODE_MPEG2_WASM &&
+         !swDecodeFallback.load()) {
+    std::unique_lock<std::mutex> lock(videoPacketMtx);
+    waitCv.wait_for(lock, std::chrono::milliseconds(200));
+  }
+  if (terminateFlag)
+    return;
+  // フォールバック発動直前まで JS-drain が消費していた古いパケットは捨てる。
+  // 次に来る VPS/SPS/PPS から decode を始めれば数秒で映像が戻る。
+  {
+    std::lock_guard<std::mutex> lock(videoPacketMtx);
+    while (!videoPacketQueue.empty()) {
+      auto p = videoPacketQueue.front();
+      videoPacketQueue.pop_front();
+      av_packet_free(&p);
+    }
+  }
   // find decoder
   const AVCodec *videoCodec =
       avcodec_find_decoder(videoStream->codecpar->codec_id);
@@ -270,13 +417,26 @@ void videoDecoderThreadFunc(bool &terminateFlag) {
     spdlog::error("avcodec_parameters_to_context failed");
     return;
   }
+  // HEVC / H.264 をマルチスレッドでデコードする。pthread_pool を事前確保している
+  // 前提（CMakeLists.txt の PTHREAD_POOL_SIZE を参照）。
+  // AudioWorklet や downloader 等とスレッドを取り合わないよう控えめに 2 にする。
+  videoCodecContext->thread_count = 2;
+  videoCodecContext->thread_type = FF_THREAD_FRAME | FF_THREAD_SLICE;
   if (avcodec_open2(videoCodecContext, videoCodec, nullptr) != 0) {
     spdlog::error("avcodec_open2 failed");
     return;
   }
-  spdlog::debug("avcodec for video open success.");
+  spdlog::info("avcodec for video open success. thread_count={} active_thread_type={}",
+               videoCodecContext->thread_count,
+               videoCodecContext->active_thread_type);
 
   AVFrame *frame = av_frame_alloc();
+
+  // yuv420p 以外（10bit HEVC など）を yuv420p (8bit) に変換するための SwsContext
+  SwsContext *swsCtx = nullptr;
+  AVPixelFormat swsSrcFormat = AV_PIX_FMT_NONE;
+  int swsSrcWidth = 0;
+  int swsSrcHeight = 0;
 
   while (!terminateFlag) {
     AVPacket *ppacket;
@@ -296,7 +456,12 @@ void videoDecoderThreadFunc(bool &terminateFlag) {
     if (ret != 0) {
       spdlog::error("avcodec_send_packet(video) failed: {} {}", ret,
                     av_err2str(ret));
-      // return;
+      // SPS/PPS 不整合や参照フレーム不足でデコーダ状態が崩れた場合、
+      // flush して次のキーフレームから再開できるようにする。
+      // EAGAIN（出力をまず受け取れ）の場合は flush しない。
+      if (ret != AVERROR(EAGAIN)) {
+        avcodec_flush_buffers(videoCodecContext);
+      }
     }
     while (avcodec_receive_frame(videoCodecContext, frame) == 0) {
       const AVPixFmtDescriptor *desc =
@@ -331,8 +496,47 @@ void videoDecoderThreadFunc(bool &terminateFlag) {
       frame->time_base.den = videoStream->time_base.den;
       frame->time_base.num = videoStream->time_base.num;
 
-      AVFrame *cloneFrame = av_frame_clone(frame);
-      {
+      AVFrame *cloneFrame = nullptr;
+      AVPixelFormat srcFormat = (AVPixelFormat)frame->format;
+      if (srcFormat == AV_PIX_FMT_YUV420P) {
+        cloneFrame = av_frame_clone(frame);
+      } else {
+        // WebGPU 描画パスは 8bit yuv420p 前提なので、それ以外は変換する
+        // （HEVC Main10 / yuv420p10le や 4:2:2 などをここで吸収する）
+        if (!swsCtx || swsSrcFormat != srcFormat ||
+            swsSrcWidth != frame->width || swsSrcHeight != frame->height) {
+          if (swsCtx) {
+            sws_freeContext(swsCtx);
+          }
+          swsCtx = sws_getContext(frame->width, frame->height, srcFormat,
+                                  frame->width, frame->height,
+                                  AV_PIX_FMT_YUV420P, SWS_BILINEAR, nullptr,
+                                  nullptr, nullptr);
+          swsSrcFormat = srcFormat;
+          swsSrcWidth = frame->width;
+          swsSrcHeight = frame->height;
+          spdlog::info("sws_getContext: {} {}x{} -> yuv420p",
+                       av_get_pix_fmt_name(srcFormat), frame->width,
+                       frame->height);
+        }
+        if (swsCtx) {
+          cloneFrame = av_frame_alloc();
+          cloneFrame->format = AV_PIX_FMT_YUV420P;
+          cloneFrame->width = frame->width;
+          cloneFrame->height = frame->height;
+          cloneFrame->pts = frame->pts;
+          cloneFrame->time_base = frame->time_base;
+          cloneFrame->flags = frame->flags;
+          if (av_frame_get_buffer(cloneFrame, 0) < 0) {
+            spdlog::error("av_frame_get_buffer failed");
+            av_frame_free(&cloneFrame);
+          } else {
+            sws_scale(swsCtx, frame->data, frame->linesize, 0, frame->height,
+                      cloneFrame->data, cloneFrame->linesize);
+          }
+        }
+      }
+      if (cloneFrame) {
         std::lock_guard<std::mutex> lock(videoFrameMtx);
         videoFrameFound = true;
 
@@ -342,6 +546,9 @@ void videoDecoderThreadFunc(bool &terminateFlag) {
     av_packet_free(&ppacket);
   }
 
+  if (swsCtx) {
+    sws_freeContext(swsCtx);
+  }
   spdlog::debug("freeing videoCodecContext");
   avcodec_free_context(&videoCodecContext);
 }
@@ -524,11 +731,32 @@ void decoderThreadFunc() {
                    captionStream->index,
                    avcodec_get_name(captionStream->codecpar->codec_id));
     }
+
+    // codec_id からビデオデコードモードを決定。
+    // H.264/HEVC は JS (WebCodecs) HW デコードに振り、MPEG-2 等は従来通り wasm で。
+    switch (videoStream->codecpar->codec_id) {
+    case AV_CODEC_ID_H264:
+      videoDecodeMode = MODE_H264_JS;
+      break;
+    case AV_CODEC_ID_HEVC:
+      videoDecodeMode = MODE_HEVC_JS;
+      break;
+    default:
+      videoDecodeMode = MODE_MPEG2_WASM;
+      break;
+    }
+    videoConfigSent = false;
+    spdlog::info("videoDecodeMode={}", (int)videoDecodeMode);
   }
 
   bool videoTerminateFlag = false;
   bool audioTerminateFlag = false;
-  std::thread videoDecoderThread =
+  swDecodeFallback = false;
+  std::thread videoDecoderThread;
+  // HEVC/H.264 でも WebCodecs が再生失敗してフォールバック要求が来た場合に備え、
+  // 常に decoder スレッドを起動しておく。JS モード中は packetQueue が JS 側で
+  // ドレインされるためスレッドは cv で待機しっぱなしになる。
+  videoDecoderThread =
       std::thread([&]() { videoDecoderThreadFunc(videoTerminateFlag); });
   std::thread audioDecoderThread =
       std::thread([&]() { audioDecoderThreadFunc(audioTerminateFlag); });
@@ -607,7 +835,9 @@ void decoderThreadFunc() {
     audioPacketCv.notify_all();
   }
   spdlog::debug("join to videoDecoderThread");
-  videoDecoderThread.join();
+  if (videoDecoderThread.joinable()) {
+    videoDecoderThread.join();
+  }
   spdlog::debug("join to audioDecoderThread");
   audioDecoderThread.join();
 
@@ -649,6 +879,47 @@ void decoderMainloop() {
                 "videoPacketQueue:{} audioPacketQueue:{}",
                 videoFrameQueue.size(), audioFrameQueue.size(),
                 videoPacketQueue.size(), audioPacketQueue.size());
+
+  // JS (WebCodecs) デコードモード: video packet を JS にドレインする。
+  if (videoStream && videoDecodeMode != MODE_MPEG2_WASM && !swDecodeFallback) {
+    if (!videoConfigSent && !videoConfigCallback.isNull()) {
+      auto cfg = emscripten::val::object();
+      cfg.set("codec",
+              std::string(videoDecodeMode == MODE_H264_JS ? "h264" : "hevc"));
+      cfg.set("width", videoStream->codecpar->width);
+      cfg.set("height", videoStream->codecpar->height);
+      cfg.set("timeBaseNum", videoStream->time_base.num);
+      cfg.set("timeBaseDen", videoStream->time_base.den);
+      videoConfigCallback(cfg);
+      videoConfigSent = true;
+    }
+    if (!videoChunkCallback.isNull()) {
+      while (true) {
+        AVPacket *p = nullptr;
+        {
+          std::lock_guard<std::mutex> lock(videoPacketMtx);
+          if (videoPacketQueue.empty())
+            break;
+          p = videoPacketQueue.front();
+          videoPacketQueue.pop_front();
+        }
+        auto info = emscripten::val::object();
+        info.set("data", emscripten::val(emscripten::typed_memory_view<uint8_t>(
+                             p->size, p->data)));
+        info.set("pts", (double)p->pts);
+        bool isKey = (p->flags & AV_PKT_FLAG_KEY) != 0;
+        if (!isKey) {
+          isKey = packetHasKeyNal(p->data, p->size,
+                                  videoDecodeMode == MODE_HEVC_JS);
+        }
+        info.set("isKey", isKey);
+        info.set("timeBaseNum", videoStream->time_base.num);
+        info.set("timeBaseDen", videoStream->time_base.den);
+        videoChunkCallback(info);
+        av_packet_free(&p);
+      }
+    }
+  }
 
   if (videoStream && !audioStreamList.empty() && !statsCallback.isNull()) {
     auto duration = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -703,6 +974,14 @@ void decoderMainloop() {
     }
   }
 
+  static int loopCount = 0;
+  loopCount++;
+  if (loopCount % 120 == 0) {
+    spdlog::info("mainloop currentFrame={} audioFrame={} vQ={} aQ={}",
+                 currentFrame ? "yes" : "NO",
+                 audioFrame ? "yes" : "NO",
+                 videoFrameQueue.size(), audioFrameQueue.size());
+  }
   if (currentFrame && audioFrame) {
     // 次のVideoFrameをまずは見る（条件を満たせばpopする）
     // AudioFrameは完全に見るだけ
@@ -736,6 +1015,13 @@ void decoderMainloop() {
 
     // 1フレーム分くらいはズレてもいいからこれでいいか。フレーム真面目に考えると良くわからない。
     bool showFlag = estimatedAudioPlayTime > videoPtsTime;
+    static int showLogCount = 0;
+    if (++showLogCount % 60 == 0) {
+      spdlog::info("show? videoPts={:.3f} audioPts={:.3f} estAudio={:.3f} buf={} sr={} show={}",
+                   videoPtsTime, audioPtsTime, estimatedAudioPlayTime,
+                   bufferedAudioSamples, audioStreamList[0]->codecpar->sample_rate,
+                   showFlag);
+    }
 
     // リップシンク条件を満たしてたらVideoFrame再生
     if (showFlag) {
