@@ -38,14 +38,9 @@ module.exports = {
       }
     ]
   },
-  async rewrites () {
-    return [
-      {
-        source: '/api/:path*',
-        destination: 'http://mirakc:40772/api/:path*'
-      }
-    ]
-  },
+  // mirakurun へのアクセスは pages/api/proxy/[...path].ts の動的プロキシ経由
+  // に統一。devcontainer の mirakc を使う場合も UI の Mirakurun サーバー欄に
+  // http://mirakc:40772 を入力すれば、プロキシ経由で接続される。
   webpack: (config, { webpack }) => {
     const experiments = config.experiments || {}
     config.experiments = {

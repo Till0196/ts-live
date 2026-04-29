@@ -26,6 +26,7 @@ import { CartesianGrid, LineChart, XAxis, YAxis, Line, Legend } from 'recharts'
 import Head from 'next/head'
 import { WasmModule, StatsData } from '../lib/wasmmodule'
 import * as wasmVideoDecoder from '../lib/wasmVideoDecoder'
+import { proxyFetch } from '../lib/proxyFetch'
 import dayjs from 'dayjs'
 
 import { Program, Service } from 'mirakurun/api'
@@ -75,7 +76,6 @@ const Page: NextPage = () => {
   const [volume, setVolume] = useLocalStorage<number>('tsplayerVolume', 1.0)
   const [mute, setMute] = useLocalStorage<boolean>('tsplayerMute', false)
 
-  const [stopFunc, setStopFunc] = useState(() => () => {})
   const [chartData, setChartData] = useState<Array<StatsData>>([
     {
       time: 0,
@@ -159,7 +159,7 @@ const Page: NextPage = () => {
 
   useEffect(() => {
     if (!mirakurunServer) return
-    fetch(`${mirakurunServer}/api/version`)
+    proxyFetch(mirakurunServer, '/api/version')
       .then(response => {
         if (response.ok && response.body !== null) {
           return response.json().then(({ current }) => {
@@ -178,7 +178,7 @@ const Page: NextPage = () => {
     if (!mirakurunServer || !mirakurunOk) {
       return
     }
-    fetch(`${mirakurunServer}/api/services?type=1`).then(response => {
+    proxyFetch(mirakurunServer, '/api/services?type=1').then(response => {
       if (response.ok && response.body !== null) {
         response.json().then((retval: Array<Service>) => {
           const registeredIdMap: { [key: string]: boolean } = {}
@@ -203,7 +203,7 @@ const Page: NextPage = () => {
     if (!mirakurunServer || !mirakurunOk) {
       return
     }
-    fetch(`${mirakurunServer}/api/programs`).then(response => {
+    proxyFetch(mirakurunServer, '/api/programs').then(response => {
       if (response.ok && response.body !== null) {
         response.json().then((retVal: Array<Program>) => {
           setPrograms(retVal)
@@ -296,8 +296,6 @@ const Page: NextPage = () => {
       return
     }
     const Module = wasmMod
-    // 現在の再生中を止める（or 何もしない）
-    stopFunc()
 
     // 視聴中のスリープを避ける
     if (!wakeLock) {
@@ -315,69 +313,80 @@ const Page: NextPage = () => {
       Module.setStatsCallback(null)
     }
 
-    // 0.2秒遅らす
-    setTimeout(() => {
-      // 再生スタート
+    // useEffect の cleanup で確実に止めるために、React の cleanup pattern を使う。
+    // setStopFunc を経由した state ベースの停止だと、500ms の setTimeout 中に
+    // チャンネルが再切替された場合にゾンビ fetch が残る競合があった。
+    // クライアント切断検知はプロキシ側 (back-pressure timeout) が担当する。
+    const ac = new AbortController()
+    let canceled = false
+
+    const timer = setTimeout(async () => {
+      if (canceled) return
+
       if (playMode === 'live') {
-        const ac = new AbortController()
-        setStopFunc(() => () => {
-          console.log('abort fetch')
-          ac.abort()
-          wasmVideoDecoder.dispose()
-          Module.reset()
-          console.log('abort fetch done.')
-        })
-        const url = `${mirakurunServer}/api/services/${activeService.id}/stream?decode=1`
-        console.log('start fetch', url, Module)
-        fetch(url, {
-          signal: ac.signal,
-          headers: { 'X-Mirakurun-Priority': '0' },
-        })
-          .then(async response => {
-            if (!response.body) {
-              console.error('response body is not supplied.')
-              return
-            }
-            const sleep = (msec: number) => new Promise(resolve => setTimeout(resolve, msec))
-            const reader = response.body.getReader()
-            let ret = await reader.read()
-            while (!ret.done) {
-              if (ret.value) {
-                try {
-                  while (true) {
-                    const buffer = Module.getNextInputBuffer(ret.value.length)
-                    if (!buffer) {
-                      await sleep(100)
-                      continue
-                    }
-                    buffer.set(ret.value)
-                    // console.debug('calling enqueueData', chunk.length)
-                    Module.commitInputData(ret.value.length)
-                    // console.debug('enqueData done.')
-                    break
+        const path = `/api/services/${activeService.id}/stream?decode=1`
+        console.log('start fetch', mirakurunServer, path, Module)
+        try {
+          const response = await proxyFetch(mirakurunServer, path, {
+            signal: ac.signal,
+            headers: { 'X-Mirakurun-Priority': '0' },
+          })
+          if (!response.body) {
+            console.error('response body is not supplied.')
+            return
+          }
+          const sleep = (msec: number) => new Promise(resolve => setTimeout(resolve, msec))
+          const reader = response.body.getReader()
+          let ret = await reader.read()
+          while (!ret.done && !canceled) {
+            if (ret.value) {
+              try {
+                while (!canceled) {
+                  const buffer = Module.getNextInputBuffer(ret.value.length)
+                  if (!buffer) {
+                    await sleep(100)
+                    continue
                   }
-                } catch (ex) {
-                  if (typeof ex === 'number') {
-                    console.error(Module.getExceptionMsg(ex))
-                    throw ex
-                  }
+                  buffer.set(ret.value)
+                  Module.commitInputData(ret.value.length)
+                  break
+                }
+              } catch (ex) {
+                if (typeof ex === 'number') {
+                  console.error(Module.getExceptionMsg(ex))
+                  throw ex
                 }
               }
-              ret = await reader.read()
             }
-          })
-          .catch(ex => {
-            console.log('fetch aborted ex:', ex)
-          })
+            ret = await reader.read()
+          }
+          // canceled で抜けたときは reader を確実に解放して TCP も閉じる
+          if (canceled) {
+            try {
+              await reader.cancel()
+            } catch {}
+          }
+        } catch (ex) {
+          console.log('fetch aborted ex:', ex)
+        }
       } else if (playMode === 'file') {
-        setStopFunc(() => () => {
-          wasmVideoDecoder.dispose()
-          Module.reset()
-        })
         const url = `${epgStationServer}/api/videos/${activeRecordedFileId}`
         Module.playFile(url)
       }
     }, 500)
+
+    return () => {
+      // チャンネル切替・コンポーネント消滅時に呼ばれる。
+      // 500ms 待機中なら fetch を始めさせない、
+      // 受信中なら abort + Module.reset で停止。
+      // ブラウザが TCP を即時クローズしなくても、proxy 側の back-pressure
+      // timeout が 5 秒以内に検知して mirakurun の上流接続を切る。
+      canceled = true
+      clearTimeout(timer)
+      ac.abort()
+      wasmVideoDecoder.dispose()
+      Module.reset()
+    }
   }, [
     touched,
     mirakurunOk,
